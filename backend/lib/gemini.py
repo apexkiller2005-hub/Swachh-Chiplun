@@ -27,8 +27,18 @@ FRIENDLY = {
     "offline": "Cannot reach the AI service. Check your internet connection and try again.",
     "invalid": "The AI could not read this clearly. Please retake a sharper, well-lit photo or add a short description.",
     "error": "The AI service had a problem. Please try again.",
+    "geo": "The AI model is not available from the server's region. Please try again later.",
+    "missing": "The AI model is not available right now. Please try again later.",
 }
-HTTP_STATUS = {"busy": 429, "key": 503, "offline": 503, "invalid": 422, "error": 502}
+HTTP_STATUS = {
+    "busy": 429,
+    "key": 503,
+    "offline": 503,
+    "invalid": 422,
+    "error": 502,
+    "geo": 503,
+    "missing": 502,
+}
 
 
 class AIError(Exception):
@@ -68,7 +78,9 @@ def client() -> genai.Client:
         raise AIError("key", "GEMINI_API_KEY is empty")
     if _client is None or key != _client_key:
         try:
-            http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_MS)
+            # v1beta is required for the "latest" aliases and preview models; the SDK's
+            # default v1 does not serve them (404 NOT_FOUND for API version v1).
+            http_options = types.HttpOptions(api_version="v1beta", timeout=REQUEST_TIMEOUT_MS)
             _client = genai.Client(api_key=key, http_options=http_options)
         except Exception:  # older SDK without http_options support
             _client = genai.Client(api_key=key)
@@ -77,21 +89,25 @@ def client() -> genai.Client:
 
 
 # Free-tier quotas are per model and per day, and individual models are frequently
-# overloaded ("UNAVAILABLE: high demand"). Order matters: the first entries answer
-# fastest when healthy, later entries are the safety net.
+# overloaded ("UNAVAILABLE: high demand") or only served in some regions. Order:
+# broadly-available "lite" models first (fast, cheap), then newer/fallback models.
 MODEL_FALLBACKS = [
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-3.7-flash",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3-flash-preview",
 ]
 
 # Cooldown for models that recently returned a capacity/quota error, so we don't
 # waste a round-trip (and the user's time) re-probing an exhausted model.
 _MODEL_COOLDOWN: dict[str, float] = {}
 _COOLDOWN_SECONDS = 120.0
+
+# Models that rejected the disabled-"thinking" flag once (HTTP 400). Remembering them
+# saves a wasted round-trip on every later request.
+_NO_THINKING: set[str] = set()
 
 # Last few attempts (model + outcome) for the public /api/health/ai diagnostic.
 _RECENT: list[dict] = []
@@ -153,6 +169,7 @@ async def generate(contents, config: types.GenerateContentConfig):
     """
     _RECENT.clear()
     last_exc: AIError | None = None
+    saw_busy = False
 
     candidates = _candidates()
     if candidates and all(_on_cooldown(m) for m in candidates):
@@ -161,7 +178,7 @@ async def generate(contents, config: types.GenerateContentConfig):
         raise AIError("busy", "all models are cooling down after quota/capacity errors")
 
     for model in candidates:
-        variant = config
+        variant = _without_thinking(config) if model in _NO_THINKING else config
         for attempt in (1, 2):
             try:
                 result = await _generate_once(contents, variant, model)
@@ -169,14 +186,23 @@ async def generate(contents, config: types.GenerateContentConfig):
                 return result
             except AIError as exc:
                 _record({"model": model, "attempt": attempt, "kind": exc.kind, "detail": exc.detail[:140]})
-                last_exc = exc
                 logger.info("model %s attempt %s failed (%s)", model, attempt, exc.kind)
+                last_exc = exc
 
                 if exc.kind in ("key", "invalid"):
-                    raise  # not a per-model problem — retrying another model won't help
+                    raise  # not a per-model problem — another model won't help
+
+                if exc.kind == "busy":
+                    saw_busy = True
+
+                # This model doesn't exist on this API version, or is blocked in this
+                # region. Neither is recoverable here — just try the next model.
+                if exc.kind in ("geo", "missing"):
+                    break
 
                 # A 400 usually means this model dislikes the disabled-thinking flag.
                 if exc.kind == "error" and _has_thinking(variant) and attempt == 1:
+                    _NO_THINKING.add(model)
                     variant = _without_thinking(variant)
                     logger.info("model %s rejected thinking config; retrying without it", model)
                     continue
@@ -189,16 +215,13 @@ async def generate(contents, config: types.GenerateContentConfig):
                     _cooldown(model)
                 break
 
-    # Everything failed — one last shot at the configured model.
-    try:
-        result = await _generate_once(contents, _without_thinking(config), model_name())
-        _record({"model": model_name(), "ok": True, "note": "final retry"})
-        return result
-    except AIError as exc:
-        _record({"model": model_name(), "kind": exc.kind, "detail": exc.detail[:140], "note": "final retry"})
-        if last_exc is not None:
-            raise AIError(last_exc.kind, last_exc.detail) from None
-        raise
+    # Every model failed. Prefer the most user-actionable reason: "busy" (retry
+    # later) beats a region/model limitation, which beats a generic error.
+    if saw_busy:
+        raise AIError("busy", last_exc.detail if last_exc else "") from None
+    if last_exc is not None:
+        raise AIError(last_exc.kind, last_exc.detail) from None
+    raise AIError("error", "no usable AI model")
 
 
 async def _generate_once(contents, config: types.GenerateContentConfig, model: str):
@@ -218,11 +241,16 @@ async def _generate_once(contents, config: types.GenerateContentConfig, model: s
         if exc.code == 503 or "UNAVAILABLE" in text or "OVERLOADED" in text:
             logger.warning("Gemini model %s is overloaded", model)
             raise AIError("busy", _brief(exc)) from None
+        if "LOCATION IS NOT SUPPORTED" in text:
+            # Google serves some models only in certain countries; Render's region may
+            # not be covered. Try the next model instead of failing the request.
+            logger.warning("Gemini model %s is not available from this region", model)
+            raise AIError("geo", _brief(exc)) from None
+        if exc.code == 404 or "NOT_FOUND" in text:
+            logger.warning("Gemini model %s does not exist for this API version", model)
+            raise AIError("missing", _brief(exc)) from None
         if exc.code == 400 and ("IMAGE" in text or "INLINE" in text or "MIME" in text):
             raise AIError("invalid", _brief(exc)) from None
-        if exc.code == 404:
-            logger.warning("Gemini model %s not found — check GEMINI_MODEL", model)
-            raise AIError("key", _brief(exc)) from None
         logger.warning("Gemini client error %s (%s): %s", exc.code, model, _brief(exc))
         raise AIError("error", _brief(exc)) from None
     except errors.ServerError as exc:

@@ -13,6 +13,7 @@ from lib.ai import LANGUAGE_NAMES
 from lib.db import db
 from lib.gemini import FRIENDLY, AIError, generate
 from lib.guidelines import list_guidelines
+from lib.offline_classify import guess as offline_guess
 from lib.security import rate_limit
 from models.waste import Classification, ClassificationRequest
 
@@ -129,6 +130,7 @@ async def classify_item(input: ClassificationRequest, member: dict = Depends(rat
             pass
     config = types.GenerateContentConfig(**_cfg)
     data = None
+    ai_error: AIError | None = None
     try:
         for _attempt in range(2):  # validate every result; retry once if invalid
             reply = await generate(contents, config)
@@ -141,7 +143,16 @@ async def classify_item(input: ClassificationRequest, member: dict = Depends(rat
                 pass
             logger.warning("classify: invalid AI result, retrying once")
     except AIError as exc:
-        raise HTTPException(status_code=exc.status, detail=exc.message) from None
+        ai_error = exc
+
+    if data is None and ai_error is not None:
+        # Every model failed (quota/region/outage). If the user typed a description we
+        # can still give a deterministic best guess instead of an error screen.
+        if input.hint and input.hint.strip():
+            data = offline_guess(input.hint, guidelines)
+            logger.info("classify: AI unavailable (%s); using offline guess", ai_error.kind)
+        else:
+            raise HTTPException(status_code=ai_error.status, detail=ai_error.message) from None
     if data is None:
         raise HTTPException(status_code=422, detail=FRIENDLY["invalid"])
 
