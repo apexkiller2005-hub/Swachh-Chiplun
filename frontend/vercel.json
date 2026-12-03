@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/api/gemini/:target*",
+      "destination": "/api/gemini?target=:target*"
+    },
+    {
       "source": "/api/:path*",
       "destination": "https://swachh-chiplun.onrender.com/api/:path*"
     },

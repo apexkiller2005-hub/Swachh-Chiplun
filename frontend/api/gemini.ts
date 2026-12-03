@@ -2,12 +2,12 @@
 //
 // Render's free instances egress from Singapore, and Google answers those IPs with
 // 400 FAILED_PRECONDITION "User location is not supported for the API use" for every
-// model (check the backend's egress with /api/health/net). The backend therefore calls
-// Gemini through this function, which runs on Vercel.
+// model (check the backend's egress with /api/health/net). The backend therefore sends
+// Gemini requests here, and this function replays them from Vercel.
 //
-// The path after /api/gemini is forwarded verbatim, so the Google SDK works unchanged
-// when its base_url points here:
+// The target path arrives as a query parameter from vercel.json:
 //   POST /api/gemini/v1beta/models/gemini-3.5-flash-lite:generateContent
+//     -> /api/gemini?target=v1beta/models/gemini-3.5-flash-lite:generateContent
 //
 // The caller supplies the API key in `x-goog-api-key`; nothing is stored here, so the
 // endpoint cannot be used to spend this project's quota without the key.
@@ -33,16 +33,14 @@ export default async function handler(req: Req, res: Res) {
     return send(res, 405, { error: "method not allowed" });
   }
 
-  const raw = (name: string) => {
-    const value = req.headers[name];
-    return Array.isArray(value) ? value[0] : (value ?? "");
-  };
-  const key = raw("x-goog-api-key");
-  const pathParam = req.query.path;
-  const segments = (Array.isArray(pathParam) ? pathParam : pathParam ? [pathParam] : []).filter(Boolean);
-  const target = segments.join("/");
+  const first = (value: string | string[] | undefined) =>
+    (Array.isArray(value) ? value[0] : (value ?? "")).replace(/^\/+|\/+$/g, "");
+
+  const key = first(req.headers["x-goog-api-key"]);
+  const target = first(req.query.target) || first(req.headers["x-gemini-target"]);
+  const segments = target.split("/").filter(Boolean);
   if (!key || segments.length < 3 || !segments.every((s) => SEGMENT_RE.test(s))) {
-    return send(res, 400, { error: "missing or invalid x-goog-api-key / path" });
+    return send(res, 400, { error: "missing or invalid x-goog-api-key / target" });
   }
 
   const body = typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {});
@@ -51,7 +49,7 @@ export default async function handler(req: Req, res: Res) {
   }
 
   try {
-    const upstream = await fetch(`${UPSTREAM}/${target}`, {
+    const upstream = await fetch(`${UPSTREAM}/${segments.join("/")}`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": key },
       body,
