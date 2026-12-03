@@ -54,9 +54,25 @@ class AIError(Exception):
 _client: genai.Client | None = None
 _client_key: str | None = None
 
+# Relay that runs on Vercel. Render's free instances egress from a region Google
+# refuses ("User location is not supported for the API use"), so when a direct call
+# is geo-blocked the same request is retried through this relay.
+DEFAULT_RELAY_URL = "https://swachh-chiplun.vercel.app/api/gemini"
+_relay_client: genai.Client | None = None
+_relay_key: str | None = None
+_prefer_relay = False
+
 # A hung model must not eat the whole request budget: the SDK gives up after this
 # many milliseconds, we treat it as "offline" and move to the next model.
 REQUEST_TIMEOUT_MS = 20000
+
+
+def relay_url() -> str:
+    return (os.environ.get("GEMINI_RELAY_URL", "").strip() or DEFAULT_RELAY_URL).rstrip("/")
+
+
+def relay_active() -> bool:
+    return _prefer_relay
 
 
 def model_name() -> str:
@@ -86,6 +102,21 @@ def client() -> genai.Client:
             _client = genai.Client(api_key=key)
         _client_key = key
     return _client
+
+
+def relay_client() -> genai.Client:
+    global _relay_client, _relay_key
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise AIError("key", "GEMINI_API_KEY is empty")
+    if _relay_client is None or key != _relay_key:
+        http_options = types.HttpOptions(
+            api_version="v1beta",
+            base_url=relay_url(),
+            timeout=REQUEST_TIMEOUT_MS,
+        )
+        _relay_client, _relay_key = genai.Client(api_key=key, http_options=http_options), key
+    return _relay_client
 
 
 # Free-tier quotas are per model and per day, and individual models are frequently
@@ -181,11 +212,17 @@ async def generate(contents, config: types.GenerateContentConfig):
         variant = _without_thinking(config) if model in _NO_THINKING else config
         for attempt in (1, 2):
             try:
-                result = await _generate_once(contents, variant, model)
-                _record({"model": model, "ok": True})
+                result = await _generate_once(contents, variant, model, via_relay=_prefer_relay)
+                _record({"model": model, "ok": True, "via": "relay" if _prefer_relay else "direct"})
                 return result
             except AIError as exc:
-                _record({"model": model, "attempt": attempt, "kind": exc.kind, "detail": exc.detail[:140]})
+                _record({
+                    "model": model,
+                    "attempt": attempt,
+                    "kind": exc.kind,
+                    "detail": exc.detail[:140],
+                    "via": "relay" if _prefer_relay else "direct",
+                })
                 logger.info("model %s attempt %s failed (%s)", model, attempt, exc.kind)
                 last_exc = exc
 
@@ -224,14 +261,23 @@ async def generate(contents, config: types.GenerateContentConfig):
     raise AIError("error", "no usable AI model")
 
 
-async def _generate_once(contents, config: types.GenerateContentConfig, model: str):
+async def _generate_once(contents, config: types.GenerateContentConfig, model: str, via_relay: bool = False):
     """One Gemini call; maps SDK/network errors to AIError (never leaks the key)."""
+    global _prefer_relay
     try:
-        return await client().aio.models.generate_content(model=model, contents=contents, config=config)
+        client_ = relay_client() if via_relay else client()
+        return await client_.aio.models.generate_content(model=model, contents=contents, config=config)
     except AIError:
         raise
     except errors.ClientError as exc:
         text = str(exc).upper()
+        if "LOCATION IS NOT SUPPORTED" in text:
+            if via_relay:
+                raise AIError("geo", _brief(exc)) from None
+            # Google refuses this host's region — retry the exact same call via relay.
+            _prefer_relay = True
+            logger.warning("Gemini geo-blocked from this host; retrying %s through relay", model)
+            return await _generate_once(contents, config, model, via_relay=True)
         if exc.code in (401, 403) or "API_KEY" in text or "API KEY" in text:
             logger.warning("Gemini rejected the API key (code %s)", exc.code)
             raise AIError("key", _brief(exc)) from None
@@ -241,11 +287,6 @@ async def _generate_once(contents, config: types.GenerateContentConfig, model: s
         if exc.code == 503 or "UNAVAILABLE" in text or "OVERLOADED" in text:
             logger.warning("Gemini model %s is overloaded", model)
             raise AIError("busy", _brief(exc)) from None
-        if "LOCATION IS NOT SUPPORTED" in text:
-            # Google serves some models only in certain countries; Render's region may
-            # not be covered. Try the next model instead of failing the request.
-            logger.warning("Gemini model %s is not available from this region", model)
-            raise AIError("geo", _brief(exc)) from None
         if exc.code == 404 or "NOT_FOUND" in text:
             logger.warning("Gemini model %s does not exist for this API version", model)
             raise AIError("missing", _brief(exc)) from None

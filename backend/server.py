@@ -179,7 +179,7 @@ _AI_CHECK_TTL = 300.0
 async def health_ai(refresh: bool = False):
     import time
 
-    from lib.gemini import AIError, generate, is_configured, last_attempts, model_name
+    from lib.gemini import AIError, generate, is_configured, last_attempts, model_name, relay_active, relay_url
     from google.genai import types
 
     now = time.time()
@@ -209,6 +209,8 @@ async def health_ai(refresh: bool = False):
         result = {"ok": False, "kind": "error", "message": f"{type(exc).__name__}: {str(exc)[:200]}", "model": model_name()}
     # Which models were tried, and why each one failed (helpful when quota is the issue).
     result["attempts"] = last_attempts()
+    result["relay_url"] = relay_url()
+    result["relay_active"] = relay_active()
     _AI_CHECK_CACHE["at"] = now
     _AI_CHECK_CACHE["result"] = result
     return result

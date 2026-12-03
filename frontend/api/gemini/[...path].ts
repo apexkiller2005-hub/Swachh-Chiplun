@@ -2,24 +2,24 @@
 //
 // Render's free instances egress from Singapore, and Google answers those IPs with
 // 400 FAILED_PRECONDITION "User location is not supported for the API use" for every
-// model. Relay the same request from Vercel instead (see /api/health/net for the
-// backend's own egress).
+// model (check the backend's egress with /api/health/net). The backend therefore calls
+// Gemini through this function, which runs on Vercel.
+//
+// The path after /api/gemini is forwarded verbatim, so the Google SDK works unchanged
+// when its base_url points here:
+//   POST /api/gemini/v1beta/models/gemini-3.5-flash-lite:generateContent
 //
 // The caller supplies the API key in `x-goog-api-key`; nothing is stored here, so the
 // endpoint cannot be used to spend this project's quota without the key.
-//
-// Usage:
-//   POST /api/gemini
-//   x-goog-api-key: <GEMINI_API_KEY>
-//   x-gemini-target: v1beta/models/gemini-3.5-flash-lite:generateContent
-//   body: the same JSON body the Gemini REST API expects
 
-const TARGET_RE = /^v1(?:beta)?\/models\/[A-Za-z0-9._-]+:(?:generateContent|streamGenerateContent)$/;
+const SEGMENT_RE = /^[A-Za-z0-9._:-]+$/;
 const UPSTREAM = "https://generativelanguage.googleapis.com";
+const MAX_BODY = 12_000_000;
 
 type Req = {
   method?: string;
   headers: Record<string, string | string[] | undefined>;
+  query: Record<string, string | string[] | undefined>;
   body?: unknown;
 };
 type Res = {
@@ -38,13 +38,15 @@ export default async function handler(req: Req, res: Res) {
     return Array.isArray(value) ? value[0] : (value ?? "");
   };
   const key = raw("x-goog-api-key");
-  const target = raw("x-gemini-target");
-  if (!key || !TARGET_RE.test(target)) {
-    return send(res, 400, { error: "missing or invalid x-goog-api-key / x-gemini-target" });
+  const pathParam = req.query.path;
+  const segments = (Array.isArray(pathParam) ? pathParam : pathParam ? [pathParam] : []).filter(Boolean);
+  const target = segments.join("/");
+  if (!key || segments.length < 3 || !segments.every((s) => SEGMENT_RE.test(s))) {
+    return send(res, 400, { error: "missing or invalid x-goog-api-key / path" });
   }
 
   const body = typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {});
-  if (body.length > 12_000_000) {
+  if (body.length > MAX_BODY) {
     return send(res, 413, { error: "request body too large" });
   }
 
