@@ -141,14 +141,14 @@ _AI_CHECK_TTL = 300.0
 
 
 @api_router.get("/health/ai")
-async def health_ai():
+async def health_ai(refresh: bool = False):
     import time
 
-    from lib.gemini import AIError, generate, is_configured, model_name
+    from lib.gemini import AIError, generate, is_configured, last_attempts, model_name
     from google.genai import types
 
     now = time.time()
-    if _AI_CHECK_CACHE["result"] is not None and now - _AI_CHECK_CACHE["at"] < _AI_CHECK_TTL:
+    if not refresh and _AI_CHECK_CACHE["result"] is not None and now - _AI_CHECK_CACHE["at"] < _AI_CHECK_TTL:
         return _AI_CHECK_CACHE["result"]
     if not is_configured():
         result = {"ok": False, "kind": "key", "message": "GEMINI_API_KEY is empty on the server.", "model": model_name()}
@@ -162,9 +162,18 @@ async def health_ai():
         )
         result = {"ok": True, "model": model_name(), "reply": (reply.text or "").strip()[:40]}
     except AIError as exc:
-        result = {"ok": False, "kind": exc.kind, "status": exc.status, "message": exc.message, "model": model_name()}
+        result = {
+            "ok": False,
+            "kind": exc.kind,
+            "status": exc.status,
+            "message": exc.message,
+            "model": model_name(),
+            "detail": exc.detail,
+        }
     except Exception as exc:  # never leak secrets; report the class only
         result = {"ok": False, "kind": "error", "message": f"{type(exc).__name__}: {str(exc)[:200]}", "model": model_name()}
+    # Which models were tried, and why each one failed (helpful when quota is the issue).
+    result["attempts"] = last_attempts()
     _AI_CHECK_CACHE["at"] = now
     _AI_CHECK_CACHE["result"] = result
     return result
