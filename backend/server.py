@@ -135,7 +135,42 @@ async def health():
     }
 
 
+@api_router.get("/health/net")
+async def health_net():
+    """Public diagnostic: where does this server appear to come from?
+
+    Gemini rejects requests from some networks with "User location is not supported
+    for the API use", so knowing the egress country explains AI outages quickly.
+    """
+    import time
+
+    import httpx
+
+    now = time.time()
+    if _NET_CHECK_CACHE["result"] is not None and now - _NET_CHECK_CACHE["at"] < 600:
+        return _NET_CHECK_CACHE["result"]
+    result: dict = {"ok": False}
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get("http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,query")
+            data = r.json()
+            result = {
+                "ok": data.get("status") == "success",
+                "ip": data.get("query"),
+                "country": data.get("country"),
+                "country_code": data.get("countryCode"),
+                "region": data.get("regionName"),
+                "city": data.get("city"),
+            }
+    except Exception as exc:
+        result = {"ok": False, "error": type(exc).__name__}
+    _NET_CHECK_CACHE["at"] = now
+    _NET_CHECK_CACHE["result"] = result
+    return result
+
+
 # Cached AI self-test (public, so we can diagnose Render's Gemini key without auth).
+_NET_CHECK_CACHE: dict = {"at": 0.0, "result": None}
 _AI_CHECK_CACHE: dict = {"at": 0.0, "result": None}
 _AI_CHECK_TTL = 300.0
 
