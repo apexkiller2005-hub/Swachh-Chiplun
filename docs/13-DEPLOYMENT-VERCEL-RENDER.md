@@ -101,6 +101,8 @@ return 401. `ai_configured`, `ai_providers`, `gemini_configured` and
 AI diagnostics: `GET /api/health/ai?refresh=1` runs the normal failover path;
 `GET /api/health/ai?refresh=1&all=1` probes each configured provider separately
 and reports per-provider results, models and attempts (public, no secrets).
+Add `&probe=vision`, `&probe=tools` or `&probe=json` to test those capabilities
+(vision = image + JSON schema, tools = function calling, json = structured output).
 
 ## 3. Vercel (frontend)
 

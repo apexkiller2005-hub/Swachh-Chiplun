@@ -183,23 +183,114 @@ _AI_CHECK_CACHE: dict = {"at": 0.0, "result": None}
 _AI_CHECK_TTL = 300.0
 
 
-def _ai_probe():
-    """Tiny prompt used by the public AI diagnostic (no tools, no schema)."""
+def _ai_probe(kind: str = "text"):
+    """Tiny self-contained prompts used by the public AI diagnostic (no user data).
+
+    kind: text (default) | vision (image + JSON schema, like scans) |
+          tools (function calling, like chat) | json (structured output).
+    """
+    import base64
+
     from google.genai import types
 
+    kind = (kind or "text").strip().lower()
+    if kind == "vision":
+        # 32x32 solid red PNG — exercises image input + JSON schema together.
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOklEQVR4nO3RQREAQAjDwHJq8K8H"
+            "MSchfPhlBZSZUNOdS+90PR5Y8AfIRMhEyETIRMhEyETIRMhEIR/E3QFsTAhh9AAAAABJRU5ErkJggg=="
+        )
+        return (
+            [
+                types.Part.from_bytes(data=png, mime_type="image/png"),
+                types.Part.from_text(text="Describe the image in one word. Reply as JSON."),
+            ],
+            types.GenerateContentConfig(
+                temperature=0,
+                response_mime_type="application/json",
+                response_schema={
+                    "type": "OBJECT",
+                    "properties": {"label": {"type": "STRING"}},
+                    "required": ["label"],
+                },
+            ),
+        )
+    if kind == "tools":
+        tool = types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name="ping",
+                    description="Health probe: echo back the provided value.",
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"],
+                    },
+                )
+            ]
+        )
+        return (
+            [types.Part.from_text(text="Call the ping tool with value ok.")],
+            types.GenerateContentConfig(temperature=0, tools=[tool]),
+        )
+    if kind == "json":
+        return (
+            [types.Part.from_text(text='Reply with a JSON object like {"ok": true}.')],
+            types.GenerateContentConfig(
+                temperature=0,
+                response_mime_type="application/json",
+                response_schema={
+                    "type": "OBJECT",
+                    "properties": {"ok": {"type": "BOOLEAN"}},
+                    "required": ["ok"],
+                },
+            ),
+        )
     return (
         [types.Part.from_text(text="Reply with the single word OK.")],
         types.GenerateContentConfig(temperature=0),
     )
 
 
+def _probe_summary(kind: str, reply) -> dict:
+    """Validate a probe reply; returns fields merged into the health result."""
+    import json as _json
+
+    text = (getattr(reply, "text", "") or "").strip()
+    calls = list(getattr(reply, "function_calls", None) or [])
+    out: dict = {"reply": text[:80]}
+    if kind == "tools":
+        out["tool_calls"] = [getattr(c, "name", "") for c in calls]
+        if not calls:
+            out.update({"ok": False, "kind": "error", "detail": "model answered without calling the tool"})
+        else:
+            out["ok"] = True
+        return out
+    if kind in ("json", "vision"):
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            if start == -1 or end <= start:
+                raise ValueError("no JSON object in reply")
+            _json.loads(text[start : end + 1])
+            out["ok"] = True
+        except Exception as exc:
+            out.update({"ok": False, "kind": "error", "detail": f"unexpected probe reply: {exc}"})
+        return out
+    if not text:
+        out.update({"ok": False, "kind": "error", "detail": "empty probe reply"})
+    else:
+        out["ok"] = True
+    return out
+
+
 @api_router.get("/health/ai")
-async def health_ai(refresh: bool = False, all: bool = False):
+async def health_ai(refresh: bool = False, all: bool = False, probe: str = "text"):
     """Public AI diagnostic.
 
     Default: one cached probe through the same failover path real traffic uses
     (pass refresh=1 to bypass caches/cooldowns). `all=1` probes each configured
-    provider directly and returns a per-provider result, never cached.
+    provider directly and returns a per-provider result, never cached; combine
+    with `probe=text|vision|tools|json` to test a specific capability.
     """
     import time
 
@@ -218,6 +309,9 @@ async def health_ai(refresh: bool = False, all: bool = False):
 
     now = time.time()
     providers = providers_info()
+    probe_kind = (probe or "text").strip().lower()
+    if probe_kind not in ("text", "vision", "tools", "json"):
+        probe_kind = "text"
 
     if all:
         if not providers["order"]:
@@ -225,6 +319,7 @@ async def health_ai(refresh: bool = False, all: bool = False):
                 "ok": False,
                 "kind": "key",
                 "message": "No AI provider is configured on the server (set GEMINI_API_KEY and/or GROQ_API_KEY).",
+                "probe": probe_kind,
                 "results": {},
                 "providers": providers,
                 "attempts": [],
@@ -232,17 +327,16 @@ async def health_ai(refresh: bool = False, all: bool = False):
                 "relay_url": relay_url(),
                 "relay_active": relay_active(),
             }
-        contents, config = _ai_probe()
+        contents, config = _ai_probe(probe_kind)
         results: dict = {}
         attempts: list = []
         for name in providers["order"]:
             try:
                 reply = await generate_from(name, contents, config, force=True)
                 entry = {
-                    "ok": True,
                     "provider": name,
                     "model": last_success().get("model", ""),
-                    "reply": (getattr(reply, "text", "") or "").strip()[:40],
+                    **_probe_summary(probe_kind, reply),
                 }
             except AIError as exc:
                 entry = {
@@ -269,6 +363,7 @@ async def health_ai(refresh: bool = False, all: bool = False):
         # The app only needs ONE healthy provider, so `ok` is true if any succeeded.
         return {
             "ok": any(r.get("ok") for r in results.values()),
+            "probe": probe_kind,
             "results": results,
             "attempts": attempts,
             "providers": providers,
@@ -295,10 +390,9 @@ async def health_ai(refresh: bool = False, all: bool = False):
         reply = await generate(contents, config, force=refresh)
         success = last_success()
         result = {
-            "ok": True,
             "provider": success.get("provider"),
             "model": success.get("model") or model_name(),
-            "reply": (getattr(reply, "text", "") or "").strip()[:40],
+            **_probe_summary("text", reply),
         }
     except AIError as exc:
         result = {
