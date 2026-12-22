@@ -73,6 +73,10 @@ Environment variables:
 | `DB_NAME` | `swachh_chiplun` |
 | `CORS_ORIGINS` | `https://swachh-chiplun.vercel.app` (no quotes, no trailing slash) |
 | `GEMINI_API_KEY` | from https://aistudio.google.com/apikey |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | optional, e.g. `gemini-3.5-flash` / `gemini-3.5-flash-lite` |
+| `GROQ_API_KEY` | optional second provider from https://console.groq.com/keys — enables automatic two-way failover |
+| `GROQ_MODEL` / `GROQ_VISION_MODEL` | optional, defaults `openai/gpt-oss-120b` / `qwen/qwen3.8-27b` |
+| `AI_PROVIDER_ORDER` | optional, default `gemini,groq` (providers without keys are skipped) |
 | `CLERK_PUBLISHABLE_KEY` | `pk_test_...` **or** `pk_live_...` |
 | `CLERK_SECRET_KEY` | the matching `sk_test_...` / `sk_live_...` |
 | `CLERK_PROXY_URL` | live keys only: `https://swachh-chiplun.vercel.app/api/__clerk` |
@@ -91,7 +95,12 @@ curl https://swachh-chiplun.onrender.com/api/health
 Expected: `"status":"ok"`, `"database":true`, `"clerk_configured":true`,
 `"clerk_keys_match":true`. If `clerk_keys_match` is `false`, the two Clerk keys
 belong to different instances (test vs live) — that alone makes every API call
-return 401.
+return 401. `ai_configured`, `ai_providers`, `gemini_configured` and
+`groq_configured` show which AI providers have keys.
+
+AI diagnostics: `GET /api/health/ai?refresh=1` runs the normal failover path;
+`GET /api/health/ai?refresh=1&all=1` probes each configured provider separately
+and reports per-provider results, models and attempts (public, no secrets).
 
 ## 3. Vercel (frontend)
 

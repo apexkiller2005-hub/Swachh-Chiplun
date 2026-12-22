@@ -102,7 +102,9 @@ api_router.include_router(doorstep.router)  # Doorstep Garbage Vehicle (DEMO)
 async def health():
     """Public health check: database, AI and Clerk configuration (never returns secrets)."""
     from lib.db import db as _db
-    from lib.gemini import is_configured, model_name
+    from lib.gemini import is_configured, model_name, providers_info
+
+    ai = providers_info()
 
     try:
         await _db.command("ping")
@@ -128,6 +130,12 @@ async def health():
         "ai_configured": is_configured(),
         "ai_model": model_name(),
         "ai_fallback_model": os.environ.get("GEMINI_FALLBACK_MODEL", ""),
+        "ai_providers": ai["order"],
+        "gemini_configured": ai["gemini_configured"],
+        "gemini_model": ai["gemini_model"],
+        "groq_configured": ai["groq_configured"],
+        "groq_model": ai["groq_model"],
+        "groq_vision_model": ai["groq_vision_model"],
         "clerk_configured": bool(pk and sk),
         "clerk_mode": clerk_mode,
         "clerk_keys_match": keys_match,
@@ -175,27 +183,123 @@ _AI_CHECK_CACHE: dict = {"at": 0.0, "result": None}
 _AI_CHECK_TTL = 300.0
 
 
-@api_router.get("/health/ai")
-async def health_ai(refresh: bool = False):
-    import time
-
-    from lib.gemini import AIError, generate, is_configured, last_attempts, model_name, relay_active, relay_url
+def _ai_probe():
+    """Tiny prompt used by the public AI diagnostic (no tools, no schema)."""
     from google.genai import types
 
+    return (
+        [types.Part.from_text(text="Reply with the single word OK.")],
+        types.GenerateContentConfig(temperature=0),
+    )
+
+
+@api_router.get("/health/ai")
+async def health_ai(refresh: bool = False, all: bool = False):
+    """Public AI diagnostic.
+
+    Default: one cached probe through the same failover path real traffic uses
+    (pass refresh=1 to bypass caches/cooldowns). `all=1` probes each configured
+    provider directly and returns a per-provider result, never cached.
+    """
+    import time
+
+    from lib.gemini import (
+        AIError,
+        generate,
+        generate_from,
+        is_configured,
+        last_attempts,
+        last_success,
+        model_name,
+        providers_info,
+        relay_active,
+        relay_url,
+    )
+
     now = time.time()
+    providers = providers_info()
+
+    if all:
+        if not providers["order"]:
+            return {
+                "ok": False,
+                "kind": "key",
+                "message": "No AI provider is configured on the server (set GEMINI_API_KEY and/or GROQ_API_KEY).",
+                "results": {},
+                "providers": providers,
+                "attempts": [],
+                "last_success": last_success(),
+                "relay_url": relay_url(),
+                "relay_active": relay_active(),
+            }
+        contents, config = _ai_probe()
+        results: dict = {}
+        attempts: list = []
+        for name in providers["order"]:
+            try:
+                reply = await generate_from(name, contents, config, force=True)
+                entry = {
+                    "ok": True,
+                    "provider": name,
+                    "model": last_success().get("model", ""),
+                    "reply": (getattr(reply, "text", "") or "").strip()[:40],
+                }
+            except AIError as exc:
+                entry = {
+                    "ok": False,
+                    "provider": name,
+                    "kind": exc.kind,
+                    "status": exc.status,
+                    "message": exc.message,
+                    "detail": exc.detail,
+                }
+            except Exception as exc:  # never leak secrets; report the class only
+                entry = {
+                    "ok": False,
+                    "provider": name,
+                    "kind": "error",
+                    "message": f"{type(exc).__name__}: {str(exc)[:200]}",
+                }
+            provider_attempts = last_attempts()
+            entry["attempts"] = provider_attempts
+            if "model" not in entry:
+                entry["model"] = provider_attempts[-1].get("model", "") if provider_attempts else ""
+            attempts.extend(provider_attempts)
+            results[name] = entry
+        # The app only needs ONE healthy provider, so `ok` is true if any succeeded.
+        return {
+            "ok": any(r.get("ok") for r in results.values()),
+            "results": results,
+            "attempts": attempts,
+            "providers": providers,
+            "last_success": last_success(),
+            "relay_url": relay_url(),
+            "relay_active": relay_active(),
+        }
+
     if not refresh and _AI_CHECK_CACHE["result"] is not None and now - _AI_CHECK_CACHE["at"] < _AI_CHECK_TTL:
         return _AI_CHECK_CACHE["result"]
     if not is_configured():
-        result = {"ok": False, "kind": "key", "message": "GEMINI_API_KEY is empty on the server.", "model": model_name()}
+        result = {
+            "ok": False,
+            "kind": "key",
+            "message": "No AI provider is configured on the server (set GEMINI_API_KEY and/or GROQ_API_KEY).",
+            "model": model_name(),
+            "providers": providers,
+        }
         _AI_CHECK_CACHE["at"] = now
         _AI_CHECK_CACHE["result"] = result
         return result
+    contents, config = _ai_probe()
     try:
-        reply = await generate(
-            [types.Part.from_text(text="Reply with the single word OK.")],
-            types.GenerateContentConfig(temperature=0),
-        )
-        result = {"ok": True, "model": model_name(), "reply": (reply.text or "").strip()[:40]}
+        reply = await generate(contents, config, force=refresh)
+        success = last_success()
+        result = {
+            "ok": True,
+            "provider": success.get("provider"),
+            "model": success.get("model") or model_name(),
+            "reply": (getattr(reply, "text", "") or "").strip()[:40],
+        }
     except AIError as exc:
         result = {
             "ok": False,
@@ -207,10 +311,12 @@ async def health_ai(refresh: bool = False):
         }
     except Exception as exc:  # never leak secrets; report the class only
         result = {"ok": False, "kind": "error", "message": f"{type(exc).__name__}: {str(exc)[:200]}", "model": model_name()}
-    # Which models were tried, and why each one failed (helpful when quota is the issue).
+    # Which providers/models were tried, and why each failed (useful for quota issues).
+    result["providers"] = providers
     result["attempts"] = last_attempts()
     result["relay_url"] = relay_url()
     result["relay_active"] = relay_active()
+    result["last_success"] = last_success()
     _AI_CHECK_CACHE["at"] = now
     _AI_CHECK_CACHE["result"] = result
     return result

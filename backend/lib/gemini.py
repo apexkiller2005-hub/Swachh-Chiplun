@@ -1,8 +1,16 @@
-"""Google Gemini (free tier) — the single place the app talks to the AI.
+"""AI orchestration + Google Gemini (free tier) provider.
 
-Key:   GEMINI_API_KEY  (backend .env only, never in code / logs / git)
-Model: GEMINI_MODEL    (default gemini-3.1-flash-lite — free tier, accepts images)
-Every failure becomes an AIError with a friendly, user-facing message.
+The app talks to the AI only through `generate()` here. Two providers can be
+configured and are tried in `AI_PROVIDER_ORDER` (default: gemini, then groq):
+
+  Gemini  GEMINI_API_KEY, GEMINI_MODEL (default gemini-3.1-flash-lite)
+  Groq    GROQ_API_KEY,    GROQ_MODEL   (see lib/groq.py)
+
+Gemini calls go direct first and, if Google rejects this host's region, are retried
+automatically through the Vercel relay (`GEMINI_RELAY_URL`). A provider that fails is
+parked on a short cooldown so the next request goes straight to the healthy provider,
+then it is retried automatically. Every failure becomes an AIError with a friendly,
+user-facing message. Keys live in backend/.env or the Render/Vercel environment only.
 """
 
 import asyncio
@@ -21,9 +29,12 @@ logger = logging.getLogger(__name__)
 # output and function calling, and has a much larger free quota.
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 
+# Providers are tried in this order by default; a provider without a key is skipped.
+DEFAULT_PROVIDER_ORDER = "gemini,groq"
+
 FRIENDLY = {
     "busy": "AI is busy, please try again in a minute.",
-    "key": "The AI service is not set up correctly (check GEMINI_API_KEY in backend/.env).",
+    "key": "The AI service is not set up correctly (check the AI API keys on the server).",
     "offline": "Cannot reach the AI service. Check your internet connection and try again.",
     "invalid": "The AI could not read this clearly. Please retake a sharper, well-lit photo or add a short description.",
     "error": "The AI service had a problem. Please try again.",
@@ -66,6 +77,13 @@ _prefer_relay = False
 # many milliseconds, we treat it as "offline" and move to the next model.
 REQUEST_TIMEOUT_MS = 20000
 
+# Provider-level failover state. When every configured provider is cooling down we
+# fail fast with "AI is busy" instead of hammering failing providers.
+_PROVIDER_COOLDOWN: dict[str, float] = {}
+_PROVIDER_COOLDOWN_SECONDS = 120.0
+_LAST_SUCCESS: dict = {}
+_ERROR_PRIORITY = ("busy", "offline", "invalid", "geo", "missing", "key", "error")
+
 
 def relay_url() -> str:
     return (os.environ.get("GEMINI_RELAY_URL", "").strip() or DEFAULT_RELAY_URL).rstrip("/")
@@ -83,8 +101,61 @@ def fallback_model() -> str:
     return os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
 
 
-def is_configured() -> bool:
+def gemini_configured() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+
+def configured_providers() -> list[str]:
+    """Configured providers, in the order they should be tried."""
+    available: list[str] = []
+    if gemini_configured():
+        available.append("gemini")
+    try:
+        from lib import groq as groq_provider
+
+        if groq_provider.is_configured():
+            available.append("groq")
+    except Exception:
+        logger.exception("Groq provider could not be loaded")
+    raw = os.environ.get("AI_PROVIDER_ORDER", "").strip() or DEFAULT_PROVIDER_ORDER
+    ordered: list[str] = []
+    for name in (part.strip().lower() for part in raw.split(",")):
+        if name in available and name not in ordered:
+            ordered.append(name)
+    for name in available:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def is_configured() -> bool:
+    """True when at least one AI provider (Gemini or Groq) has a key."""
+    return bool(configured_providers())
+
+
+def providers_info() -> dict:
+    """Configured providers and their models (public health diagnostics, no keys)."""
+    try:
+        from lib import groq as groq_provider
+
+        groq_ok = groq_provider.is_configured()
+        groq_model = groq_provider.model_name()
+        groq_vision = groq_provider.vision_model_name()
+    except Exception:
+        groq_ok, groq_model, groq_vision = False, "", ""
+    return {
+        "order": configured_providers(),
+        "gemini_configured": gemini_configured(),
+        "gemini_model": model_name(),
+        "groq_configured": groq_ok,
+        "groq_model": groq_model,
+        "groq_vision_model": groq_vision,
+    }
+
+
+def last_success() -> dict:
+    """Provider + model that answered the most recent successful generate()."""
+    return dict(_LAST_SUCCESS)
 
 
 def client() -> genai.Client:
@@ -140,9 +211,9 @@ _COOLDOWN_SECONDS = 120.0
 # saves a wasted round-trip on every later request.
 _NO_THINKING: set[str] = set()
 
-# Last few attempts (model + outcome) for the public /api/health/ai diagnostic.
+# Last few attempts (provider + model + outcome) for /api/health/ai.
 _RECENT: list[dict] = []
-_RECENT_LIMIT = 16
+_RECENT_LIMIT = 40
 
 
 def last_attempts() -> list[dict]:
@@ -175,7 +246,7 @@ def _without_thinking(config):
         return config
 
 
-def _candidates() -> list[str]:
+def _candidates(force: bool = False) -> list[str]:
     ordered: list[str] = []
     for m in MODEL_FALLBACKS:
         if m and m not in ordered:
@@ -186,11 +257,115 @@ def _candidates() -> list[str]:
     backup = fallback_model()
     if backup and backup not in ordered:
         ordered.append(backup)
+    if force:
+        return ordered
     # Prefer models that are not currently on cooldown.
     return [m for m in ordered if not _on_cooldown(m)] + [m for m in ordered if _on_cooldown(m)]
 
 
-async def generate(contents, config: types.GenerateContentConfig):
+async def _call_provider(name: str, contents, config, force: bool):
+    if name == "groq":
+        from lib import groq as groq_provider
+
+        return await groq_provider.generate(contents, config, record=_record, force=force)
+    if name == "gemini":
+        return await _generate_gemini(contents, config, force=force)
+    raise AIError("error", f"unknown AI provider {name}")
+
+
+def _note_success(provider: str) -> None:
+    ok = next(
+        (a for a in reversed(_RECENT) if a.get("ok") and a.get("provider") == provider),
+        None,
+    )
+    model = (ok or {}).get("model", "")
+    if not model:  # fallback when a provider's own attempt log was not recorded
+        if provider == "gemini":
+            model = model_name()
+        elif provider == "groq":
+            try:
+                from lib import groq as groq_provider
+
+                model = groq_provider.model_name()
+            except Exception:
+                model = ""
+    _LAST_SUCCESS.clear()
+    _LAST_SUCCESS.update({"provider": provider, "model": model})
+
+
+def _pick_error(failures: list[AIError]) -> AIError:
+    """Pick the most user-actionable failure across providers."""
+    for kind in _ERROR_PRIORITY:
+        for exc in failures:
+            if exc.kind == kind:
+                return AIError(kind, exc.detail)
+    if failures:
+        return AIError(failures[-1].kind, failures[-1].detail)
+    return AIError("error", "no AI provider available")
+
+
+async def generate(contents, config: types.GenerateContentConfig, force: bool = False):
+    """Call the configured AI providers in order (Gemini and/or Groq) with failover.
+
+    Both providers are tried according to `AI_PROVIDER_ORDER` (default Gemini first,
+    Groq as the safety net; the fallback works in both directions). A provider that
+    fails is parked on a short cooldown, so the next request skips straight to the
+    healthy one; once the cooldown expires the original order is tried again. If
+    every provider is cooling down we fail fast with a "busy" error. `force=True`
+    ignores cooldowns (used by the /api/health/ai?refresh=1 diagnostic).
+    """
+    _RECENT.clear()
+    providers = configured_providers()
+    if not providers:
+        raise AIError("key", "No AI provider is configured (set GEMINI_API_KEY and/or GROQ_API_KEY)")
+
+    now = time.time()
+    fresh = [p for p in providers if force or now >= _PROVIDER_COOLDOWN.get(p, 0.0)]
+    if not fresh:
+        raise AIError("busy", "all AI providers are cooling down after recent failures")
+    cooling = [p for p in providers if p not in fresh]
+
+    failures: list[AIError] = []
+    for name in fresh + cooling:
+        try:
+            result = await _call_provider(name, contents, config, force=force)
+        except AIError as exc:
+            failures.append(exc)
+            if exc.kind != "invalid":
+                _PROVIDER_COOLDOWN[name] = time.time() + _PROVIDER_COOLDOWN_SECONDS
+            logger.info("provider %s failed (%s); trying next provider if any", name, exc.kind)
+            continue
+        except Exception as exc:  # a provider bug must not take down the other provider
+            logger.exception("provider %s crashed", name)
+            failures.append(AIError("error", f"{type(exc).__name__}: {str(exc)[:120]}"))
+            _PROVIDER_COOLDOWN[name] = time.time() + _PROVIDER_COOLDOWN_SECONDS
+            continue
+        _PROVIDER_COOLDOWN.pop(name, None)
+        _note_success(name)
+        return result
+
+    raise _pick_error(failures)
+
+
+async def generate_from(provider: str, contents, config, force: bool = True):
+    """Call exactly one configured provider (diagnostics only; normal traffic uses generate())."""
+    _RECENT.clear()
+    if provider == "gemini":
+        if not gemini_configured():
+            raise AIError("key", "GEMINI_API_KEY is empty")
+    elif provider == "groq":
+        from lib import groq as groq_provider
+
+        if not groq_provider.is_configured():
+            raise AIError("key", "GROQ_API_KEY is empty")
+    else:
+        raise AIError("error", f"unknown AI provider {provider}")
+    result = await _call_provider(provider, contents, config, force=force)
+    _note_success(provider)
+    return result
+
+
+async def _generate_gemini(contents, config: types.GenerateContentConfig, force: bool = False):
     """Gemini call with automatic model fallback, retries and config self-healing.
 
     Every model is tried with the caller's config; if a model rejects the disabled
@@ -198,36 +373,47 @@ async def generate(contents, config: types.GenerateContentConfig):
     errors (429/503) are retried once, then the model is parked on a short cooldown
     so later requests skip it instead of probing it again.
     """
-    _RECENT.clear()
+    if not gemini_configured():
+        raise AIError("key", "GEMINI_API_KEY is empty")
     last_exc: AIError | None = None
     saw_busy = False
 
-    candidates = _candidates()
-    if candidates and all(_on_cooldown(m) for m in candidates):
-        # Every model hit its quota/capacity limit moments ago: fail fast and tell the
-        # user "AI is busy" instead of making them wait through a doomed retry storm.
-        raise AIError("busy", "all models are cooling down after quota/capacity errors")
+    candidates = _candidates(force=force)
+    if not force and candidates and all(_on_cooldown(m) for m in candidates):
+        # Every model hit its quota/capacity limit moments ago: fail fast and let the
+        # orchestrator try the other provider instead of a doomed retry storm.
+        raise AIError("busy", "all Gemini models are cooling down after quota/capacity errors")
 
     for model in candidates:
         variant = _without_thinking(config) if model in _NO_THINKING else config
         for attempt in (1, 2):
             try:
                 result = await _generate_once(contents, variant, model, via_relay=_prefer_relay)
-                _record({"model": model, "ok": True, "via": "relay" if _prefer_relay else "direct"})
+                _record(
+                    {
+                        "provider": "gemini",
+                        "model": model,
+                        "ok": True,
+                        "via": "relay" if _prefer_relay else "direct",
+                    }
+                )
                 return result
             except AIError as exc:
-                _record({
-                    "model": model,
-                    "attempt": attempt,
-                    "kind": exc.kind,
-                    "detail": exc.detail[:140],
-                    "via": "relay" if _prefer_relay else "direct",
-                })
+                _record(
+                    {
+                        "provider": "gemini",
+                        "model": model,
+                        "attempt": attempt,
+                        "kind": exc.kind,
+                        "detail": exc.detail[:140],
+                        "via": "relay" if _prefer_relay else "direct",
+                    }
+                )
                 logger.info("model %s attempt %s failed (%s)", model, attempt, exc.kind)
                 last_exc = exc
 
                 if exc.kind in ("key", "invalid"):
-                    raise  # not a per-model problem — another model won't help
+                    raise  # not a per-model problem — fall back to the other provider
 
                 if exc.kind == "busy":
                     saw_busy = True
